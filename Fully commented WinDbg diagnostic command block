@@ -1,0 +1,328 @@
+///////////////////////////////////////////////////////////////////////////////
+// LOCK XADD / ExpPoolTrackerChargeEntry DIAGNOSTIC
+//
+// PURPOSE:
+//   Determine whether the 8-byte memory operand of:
+//
+//       lock xadd qword ptr [r14+r8],rbp
+//
+//   is an architecturally ordinary/legal target.
+//
+//   We are specifically investigating whether the effective address has
+//   unusual properties involving:
+//     - canonicality
+//     - alignment
+//     - cache-line boundaries
+//     - 4 KiB page boundaries
+//     - page validity / writability
+//     - memory mapping / PTE state
+//     - physical address translation
+//     - surrounding memory contents
+//
+// IMPORTANT:
+//   An unaligned LOCK XADD is NOT automatically illegal on x86.
+//   Likewise, crossing a cache-line boundary is not automatically illegal.
+//
+//   We are collecting evidence. We are NOT assuming in advance that
+//   misalignment or a boundary crossing explains the #GP.
+//
+//   The critical address is:
+//
+//       T = R14 + R8
+//
+//   The instruction performs an atomic 64-bit RMW on [T ... T+7].
+//
+//   Please return the COMPLETE OUTPUT of this block.
+//   Do not summarize or interpret it first.
+//   The raw WinDbg output is much more useful to us.
+//
+///////////////////////////////////////////////////////////////////////////////
+
+
+///////////////////////////////////////////////////////////////////////////////
+// 1. RESTORE THE EXCEPTION CONTEXT
+//
+// .ecxr:
+//   Switches WinDbg to the exception context associated with the crash.
+//
+// r:
+//   Displays the current register state.
+//
+// u @rip-20 @rip+20:
+//   Disassembles instructions around RIP so we can verify that the
+//   faulting instruction really is the LOCK XADD we are investigating.
+//
+// .exr -1:
+//   Displays the most recent exception record.
+//
+// We need to confirm that RIP is at the expected:
+//
+//   nt!ExpPoolTrackerChargeEntry+0x40
+//
+// and that the instruction is:
+//
+//   lock xadd qword ptr [r14+r8],rbp
+//
+///////////////////////////////////////////////////////////////////////////////
+
+.ecxr
+r
+u @rip-20 @rip+20
+.exr -1
+
+
+///////////////////////////////////////////////////////////////////////////////
+// 2. CAPTURE THE REGISTERS THAT FORM THE MEMORY OPERAND
+//
+// r r14 r8 rbp rip:
+//
+//   R14 and R8 are the two registers used to calculate the memory address.
+//
+//   RBP is the value being added by XADD.
+//
+//   RIP identifies the instruction that generated the fault.
+//
+// The important calculation is:
+//
+//   T = R14 + R8
+//
+// T is the actual virtual address of the 64-bit memory operand.
+//
+// NOTE:
+//   R14 and R8 individually are NOT the memory address.
+//   The CPU uses their sum as the effective address.
+//
+///////////////////////////////////////////////////////////////////////////////
+
+r r14 r8 rbp rip
+
+
+///////////////////////////////////////////////////////////////////////////////
+// 3. CALCULATE THE EFFECTIVE ADDRESS
+//
+// This calculates:
+//
+//   T = R14 + R8
+//
+// Record this value carefully.
+//
+// The instruction:
+//
+//   lock xadd qword ptr [r14+r8],rbp
+//
+// accesses 8 bytes beginning at T:
+//
+//   T
+//   T+1
+//   T+2
+//   T+3
+//   T+4
+//   T+5
+//   T+6
+//   T+7
+//
+// T+7 is therefore the LAST byte touched by the 64-bit RMW.
+//
+// If automatic pseudo-register assignment works in this WinDbg version,
+// we store both addresses as @$t0 and @$t1.
+//
+///////////////////////////////////////////////////////////////////////////////
+
+r @$t0 = @r14 + @r8
+r @$t1 = @$t0 + 7
+
+? @r14 + @r8
+
+
+///////////////////////////////////////////////////////////////////////////////
+// 4. PRINT THE BASIC OPERAND GEOMETRY
+//
+// These calculations tell us how the 8-byte operand sits in memory.
+//
+// T & 7:
+//   Offset within an 8-byte alignment boundary.
+//
+//   0 = naturally aligned 64-bit address.
+//   Nonzero = unaligned.
+//
+// T & 0x3f:
+//   Offset within a 64-byte cache line.
+//
+//   Values 0 through 56:
+//       Entire 8-byte operand fits inside one 64-byte cache line.
+//
+//   Values 57 through 63:
+//       The 8-byte operand crosses a 64-byte cache-line boundary.
+//
+// T & 0xfff:
+//   Offset within a 4096-byte page.
+//
+//   Values 0 through 4088:
+//       Entire 8-byte operand fits inside one 4 KiB page.
+//
+//   Values 4089 through 4095:
+//       The 8-byte operand crosses a 4 KiB page boundary.
+//
+// IMPORTANT:
+//   None of these results alone proves that the LOCK XADD is illegal.
+//   They tell us whether the operand has unusual geometry that deserves
+//   further investigation.
+//
+///////////////////////////////////////////////////////////////////////////////
+
+.printf "\n========== LOCK XADD TARGET GEOMETRY ==========\n"
+
+.printf "Effective address T       = %p\n", @$t0
+.printf "End address T+7           = %p\n", @$t1
+
+.printf "T & 7  (8-byte alignment) = %p\n", @$t0 & 7
+.printf "T & 3f (cache-line off)   = %p\n", @$t0 & 0x3f
+.printf "T & fff (page offset)     = %p\n", @$t0 & 0xfff
+
+
+///////////////////////////////////////////////////////////////////////////////
+// 5. CHECK THE VIRTUAL ADDRESS / MEMORY REGION
+//
+// !address T:
+//   Asks WinDbg what virtual-memory region contains T.
+//
+// !address T+7:
+//   Does the same for the final byte of the 8-byte operand.
+//
+// WHY BOTH?
+//
+// A normal 8-byte access can cross a page boundary. In that case T and
+// T+7 may belong to different virtual-memory regions/pages.
+//
+// We want to know whether BOTH ends of the actual atomic operand are
+// legitimate kernel virtual addresses.
+//
+///////////////////////////////////////////////////////////////////////////////
+
+.printf "\n========== VIRTUAL ADDRESS / REGION ==========\n"
+
+!address @$t0
+!address @$t1
+
+
+///////////////////////////////////////////////////////////////////////////////
+// 6. INSPECT THE PAGE TABLE ENTRIES
+//
+// !pte T:
+//   Displays the page-table information for the first byte.
+//
+// !pte T+7:
+//   Displays the page-table information for the final byte.
+//
+// This is one of the most important parts of the experiment.
+//
+// We want to know whether both sides of the 8-byte RMW are:
+//
+//   - present/valid
+//   - writable
+//   - kernel/supervisor accessible
+//   - using ordinary memory attributes
+//
+// PARTICULARLY IMPORTANT:
+//
+// If T and T+7 are on different pages, the two !pte results may reveal
+// that the two halves of the 64-bit RMW have different mappings or states.
+//
+///////////////////////////////////////////////////////////////////////////////
+
+.printf "\n========== PTE: FIRST BYTE ==========\n"
+
+!pte @$t0
+
+.printf "\n========== PTE: LAST BYTE ==========\n"
+
+!pte @$t1
+
+
+///////////////////////////////////////////////////////////////////////////////
+// 7. TRANSLATE BOTH VIRTUAL ADDRESSES TO PHYSICAL ADDRESSES
+//
+// !vtop 0 T:
+//   Translates the virtual address T to its physical address.
+//
+// !vtop 0 T+7:
+//   Does the same for the final byte.
+//
+// WHY?
+//
+// !pte tells us about the virtual-memory translation.
+//
+// !vtop lets us see where those virtual addresses actually resolve in
+// physical memory.
+//
+// If T and T+7 are on the same page, they should obviously resolve through
+// the same physical page.
+//
+// If they cross a page boundary, they can legitimately resolve through
+// two different physical pages. We want to know whether both translations
+// succeed and look sane.
+//
+///////////////////////////////////////////////////////////////////////////////
+
+.printf "\n========== VIRTUAL -> PHYSICAL TRANSLATION ==========\n"
+
+!vtop 0 @$t0
+!vtop 0 @$t1
+
+
+///////////////////////////////////////////////////////////////////////////////
+// 8. INSPECT THE MEMORY SURROUNDING THE TARGET
+//
+// dq T-0x20 T+0x20:
+//   Displays 64-bit values around the target address.
+//
+// This is NOT being used to prove that the memory is valid.
+//
+// It is being used to see what the target actually looks like.
+//
+// We may find evidence of:
+//
+//   - a normal/live pool-tracker structure
+//   - freed/reused memory
+//   - pool poisoning/fill patterns
+//   - corruption
+//   - an unexpected object
+//   - otherwise suspicious contents
+//
+// This can help distinguish a Windows pool lifetime/race explanation from
+// an apparently legitimate memory target.
+//
+///////////////////////////////////////////////////////////////////////////////
+
+.printf "\n========== MEMORY AROUND TARGET ==========\n"
+
+dq @$t0-0x20 @$t0+0x20
+
+
+///////////////////////////////////////////////////////////////////////////////
+// 9. DISPLAY SEGMENT REGISTERS
+//
+// In normal 64-bit Windows these should have an ordinary flat-memory
+// configuration.
+//
+// We are collecting them because certain architectural #GP conditions
+// can involve segmentation as well as address validity.
+//
+// This is primarily a sanity check. We do not currently expect this to
+// reveal the cause.
+//
+///////////////////////////////////////////////////////////////////////////////
+
+.printf "\n========== SEGMENT REGISTERS ==========\n"
+
+r cs ds es ss fs gs
+
+
+///////////////////////////////////////////////////////////////////////////////
+// 10. END MARKER
+//
+// Everything above should be returned verbatim.
+//
+///////////////////////////////////////////////////////////////////////////////
+
+.printf "\n========== END LOCK XADD TARGET ANALYSIS ==========\n"
