@@ -1,0 +1,37 @@
+.ecxr
+r
+u @rip-20 @rip+20
+.exr -1
+r r14 r8 rbp rip
+
+r @$t0 = @r14 + @r8
+r @$t1 = @$t0 + 7
+
+.printf "\n========== LOCK XADD TARGET ANALYSIS ==========\n"
+.printf "Effective address T       = %p\n", @$t0
+.printf "End address T+7           = %p\n", @$t1
+.printf "T & 7  (8-byte alignment) = %p\n", @$t0 & 7
+.printf "T & 3f (cache-line off)   = %p\n", @$t0 & 0x3f
+.printf "T & fff(page offset)      = %p\n", @$t0 & 0xfff
+
+.printf "\n========== ADDRESS / MAPPING ==========\n"
+!address @$t0
+!address @$t1
+
+.printf "\n========== PTE: FIRST BYTE ==========\n"
+!pte @$t0
+
+.printf "\n========== PTE: LAST BYTE ==========\n"
+!pte @$t1
+
+.printf "\n========== VIRTUAL -> PHYSICAL ==========\n"
+!vtop 0 @$t0
+!vtop 0 @$t1
+
+.printf "\n========== MEMORY AROUND TARGET ==========\n"
+dq @$t0-0x20 @$t0+0x20
+
+.printf "\n========== SEGMENT REGISTERS ==========\n"
+r cs ds es ss fs gs
+
+.printf "\n========== END LOCK XADD TARGET ANALYSIS ==========\n"
